@@ -56,3 +56,18 @@ Enable it only when you want to exchange non-sensitive text with your own device
 ## Settings (v3.2-dev)
 
 Open **Settings** and move up/down to choose a preference. Click or move right to change it. Display contrast, auto-dim timing (off/15/30/60 seconds), animation toggle, OLED inversion and joystick X/Y inversion are stored in internal flash. Choose **Calibrate** and release the stick; the center is recalculated after a short delay. Live calibration lasts until reboot, when startup calibration is performed again. No extra components are required.
+
+## Arcade (v3.3-dev)
+
+Open **Games** in the launcher. Browse using up/down, then click or move right to choose a game. On the ready screen, use up/down to choose Easy, Normal or Hard; click or move right to play. During gameplay, hold the joystick click for about 0.8 seconds to pause. From the pause screen, click to resume or move left to return to the arcade list. On the result screen, click to retry or move left to return.
+
+| Game | Controls and objective |
+|---|---|
+| Coil Courier | Steer in four directions, collect outlined charge nodes, wrap around the board edges and avoid your own trail. |
+| Rebound Relay | Move left/right to return the ball and clear the targets at the top of the screen. |
+| Circuit Run | Click or move up to jump over procedurally spaced circuit gates. |
+| Labyrinth | Move in four directions through a freshly generated maze. Find the outlined goal with as few moves as possible. |
+| Orbit Guard | Move left/right to defend the base. Click or move up to fire at incoming rocks. Three lives per run. |
+| Pulse Reflex | Wait for the direction cue, then move the joystick in that direction quickly. Complete three correct rounds. |
+
+Each game's best score is saved to internal flash when a new record is achieved. Labyrinth generates fresh layouts and scores moves; difficulty mainly adjusts speed or timing in the other games. No additional hardware or Arduino libraries are required.
