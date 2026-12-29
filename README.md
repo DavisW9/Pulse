@@ -6,7 +6,7 @@ A DIY pocket-sized ESP32-S3 wireless and infrared toolkit with a monochrome OLED
 
 ## Features
 
-- Animated startup, a two-page grid launcher and responsive joystick navigation.
+- Animated startup, a grouped launcher and responsive joystick navigation.
 - Passive BLE advertisement discovery and Wi-Fi network discovery (2.4 GHz).
 - Signal-strength display and aggregate packet/channel activity monitor.
 - Infrared live decoder, waveform viewer with zoom, remote tester and history.
@@ -48,7 +48,7 @@ In **Boards Manager**, install **esp32 by Espressif Systems** (3.x) and select *
 2. Install the ESP32 Arduino board package and required libraries.
 3. Open [PULSE/PULSE.ino](PULSE/PULSE.ino) in Arduino IDE.
 4. Select **ESP32S3 Dev Module**, configure your flash size and PSRAM, then upload.
-5. Leave the joystick centered during boot. Move up/down to browse, click or move right to open, and move left to go back.
+5. Leave the joystick centered during boot. Move up/down to browse categories, click or move right to open a category or tool, and move left to go back.
 
 ## Documentation
 
@@ -60,4 +60,4 @@ In **Boards Manager**, install **esp32 by Espressif Systems** (3.x) and select *
 
 ## Status
 
-Experimental v3.3 development build. Six new software-only games use the existing ESP32-S3, OLED and joystick; no wiring changes or new libraries. The v3.2 development build passed the ESP32-S3 compile check. The arcade mechanics have been smoke-tested with simulated inputs; v3.3 hardware verification is pending.
+Experimental v3.4 development build. The launcher now groups all existing tools under Wi-Fi, Bluetooth, Infrared, Games and System. No wiring changes or new libraries. Hardware verification of the grouped launcher is pending.
