@@ -1,0 +1,921 @@
+// PULSE 3.1 — pocket wireless diagnostics
+// ESP32-S3 + SSD1306 128x64 + analog joystick + IR receiver.
+// Arduino-ESP32 3.x, Adafruit GFX, Adafruit SSD1306, IRremote 4.6.1 or later.
+// Wi-Fi/BLE scans and monitor are passive; IR is receive-only.
+// Public edition: aggregate network diagnostics only.
+#define DECODE_NEC
+#define DECODE_SONY
+#define DECODE_SAMSUNG
+#define DECODE_RC5
+#define DECODE_RC6
+#define DECODE_JVC
+#define DECODE_PANASONIC
+#define DECODE_DENON
+#define DECODE_LG
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <BLEDevice.h>
+#include <BLEScan.h>
+#define RAW_BUFFER_LENGTH 200
+#include <IRremote.hpp>
+#include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+#include <string.h>
+#include <math.h>
+#include <stdlib.h>
+
+constexpr uint8_t SDA_PIN=8, SCL_PIN=9, JOY_X=4, JOY_Y=5, JOY_SW=6, IR_PIN=11;
+constexpr uint8_t OLED_ADDR=0x3C;
+constexpr bool INVERT_X=false, INVERT_Y=false; // Change if joystick is reversed.
+constexpr int DEADZONE=650, MAX_RESULTS=40;
+constexpr uint16_t W=128, H=64;
+Adafruit_SSD1306 oled(W,H,&Wire,-1);
+constexpr uint16_t ON=SSD1306_WHITE, OFF=SSD1306_BLACK;
+
+enum App : int { BLE=0, WIFI, INFRARED, SIGNAL, INFO, MONITOR, CHANNELS, APP_COUNT };
+enum Action : int { NONE=0, UP, DOWN, LEFT, RIGHT, CLICK };
+const char* appName[]={"Bluetooth LE","Wi-Fi","Infrared","Signal meter","Device info","Packet monitor","Channel scan"};
+const char* appDesc[]={"Nearby devices","Nearby Wi-Fi","IR toolkit","Wi-Fi RSSI","About PULSE","Live RX stats","2.4 GHz activity"};
+struct ScanRow { char name[40]; int rssi; int channel; };
+struct ScanDone { int count; bool error; };
+ScanRow rows[MAX_RESULTS];
+QueueHandle_t jobs=nullptr, done=nullptr;
+
+int page=-1, selected=0, item=0, count=0;
+int centerX=2048, centerY=2048;
+bool busy=false, scanError=false, dimmed=false;
+int scanType=-1, resultsType=-1;
+uint32_t scanStarted=0, lastInput=0, lastFrame=0;
+bool irSeen=false;
+uint32_t irCount=0, irLast=0;
+uint8_t previous[W*H/8], target[W*H/8], lastSent[W*H/8];
+bool haveSent=false, cardSlide=false;
+bool animating=false;
+int slideDir=1;
+uint32_t animStart=0;
+constexpr uint32_t ANIM_MS=240;
+Action getAction();
+void handle(Action a);
+
+void txt(int x,int y,const String& s,uint8_t size=1,uint16_t color=ON) {
+  oled.setTextSize(size);
+  oled.setTextColor(color);
+  oled.setCursor(x,y);
+  oled.print(s);
+}
+String clipped(const String& s,int n) {
+  if ((int)s.length()<=n) return s;
+  return n>1 ? s.substring(0,n-1)+"~" : s.substring(0,n);
+}
+void transition(int direction) {
+  memcpy(previous,oled.getBuffer(),sizeof(previous));
+  slideDir=direction>=0?1:-1;
+  animStart=millis();
+  animating=true;cardSlide=false;
+}
+void cardTransition(int direction) { transition(direction); cardSlide=true; }
+void header(const String& title) {
+  txt(0,0,title);
+  oled.drawFastHLine(0,10,W,ON);
+}
+void footer(const String& line) {
+  oled.drawFastHLine(0,53,W,ON);
+  txt(0,56,line);
+}
+void signalBars(int x,int y,int rssi) {
+  int levels=constrain(map(rssi,-100,-40,0,5),0,5);
+  for (int i=0;i<5;i++) {
+    int h=4+i*3;
+    if (i<levels) oled.fillRect(x+i*5,y-h,3,h,ON);
+    else oled.drawRect(x+i*5,y-h,3,h,ON);
+  }
+}
+void icon(int a,int x,int y) {
+  if(a==BLE) {
+    oled.drawLine(x+13,y+2,x+13,y+28,ON);
+    oled.drawLine(x+13,y+2,x+22,y+10,ON);
+    oled.drawLine(x+22,y+10,x+5,y+24,ON);
+    oled.drawLine(x+13,y+28,x+22,y+20,ON);
+    oled.drawLine(x+22,y+20,x+5,y+6,ON);
+  } else if(a==WIFI) {
+    for(int r=6;r<=22;r+=8)
+      for(int d=215;d<=325;d+=5) {
+        float rad=d*0.0174532925f;
+        oled.drawPixel(x+15+(int)roundf(cosf(rad)*r),y+26+(int)roundf(sinf(rad)*r),ON);
+      }
+    oled.fillCircle(x+15,y+26,2,ON);
+  } else if(a==INFRARED) {
+    oled.fillRoundRect(x+2,y+8,9,17,2,ON);
+    for(int r=7;r<=19;r+=6) {
+      oled.drawLine(x+10+r,y+5,x+13+r/2,y+10,ON);
+      oled.drawLine(x+13+r/2,y+10,x+13+r/2,y+23,ON);
+      oled.drawLine(x+13+r/2,y+23,x+10+r,y+28,ON);
+    }
+  } else if(a==SIGNAL) {
+    for(int i=0;i<4;i++) oled.fillRect(x+2+i*7,y+28-(7+i*6),5,7+i*6,ON);
+  } else {
+    oled.drawRoundRect(x+5,y+5,22,22,3,ON);
+    oled.drawRect(x+10,y+10,12,12,ON);
+    for(int i=0;i<4;i++) {
+      oled.drawFastVLine(x+8+i*5,y+1,3,ON);
+      oled.drawFastVLine(x+8+i*5,y+28,3,ON);
+      oled.drawFastHLine(x+1,y+8+i*5,3,ON);
+      oled.drawFastHLine(x+28,y+8+i*5,3,ON);
+    }
+  }
+}
+void splash() {
+  uint32_t start=millis();
+  while(millis()-start<1050) {
+    uint32_t e=millis()-start;
+    oled.clearDisplay();
+    int pts[][2]={{9,20},{40,20},{47,8},{55,34},{64,12},{72,20},{119,20}};
+    int progress=constrain((int)(e/80),0,6);
+    for(int i=0;i<progress;i++)
+      oled.drawLine(pts[i][0],pts[i][1],pts[i+1][0],pts[i+1][1],ON);
+    if(progress<6) {
+      int f=e%80;
+      int x=pts[progress][0]+(pts[progress+1][0]-pts[progress][0])*f/80;
+      int y=pts[progress][1]+(pts[progress+1][1]-pts[progress][1])*f/80;
+      oled.drawLine(pts[progress][0],pts[progress][1],x,y,ON);
+    }
+    if(e>240) txt(34,38,"PULSE",2);
+    if(e>600) txt(28,56,"WIRELESS 3.1");
+    oled.display();
+    delay(2);
+  }
+}
+void home() {
+  txt(0,0,"PULSE");
+  txt(104,0,"3.1");
+  oled.drawFastHLine(0,10,W,ON);
+  oled.drawRoundRect(0,14,128,37,5,ON);
+  icon(selected,5,17);
+  txt(40,20,appName[selected]);
+  txt(40,33,appDesc[selected]);
+  for(int i=0;i<APP_COUNT;i++) {
+    if(i==selected) oled.fillRoundRect(33+i*8,56,6,4,2,ON);
+    else oled.drawCircle(36+i*8,58,1,ON);
+  }
+  txt(0,56,"^v");
+  txt(104,56,busy?"BUSY":">OK");
+}
+void scanView() {
+  header(scanType==BLE?"BLE / scanning":"Wi-Fi / scanning");
+  uint32_t t=millis()-scanStarted;
+  for(int i=0;i<12;i++) {
+    float a=i*0.5235988f;
+    int x=21+(int)roundf(12*cosf(a));
+    int y=31+(int)roundf(12*sinf(a));
+    if(i==(int)((t/85)%12)) oled.fillCircle(x,y,3,ON);
+    else oled.drawPixel(x,y,ON);
+  }
+  txt(40,23,"Listening...");
+  txt(40,36,String(t/1000)+"s");
+  footer("LEFT: back");
+}
+void resultsView() {
+  static float meter=0;
+  bool signal=page==SIGNAL;
+  header(page==BLE?"BLE / results":signal?"Wi-Fi / signal":"Wi-Fi / results");
+  if(busy) { meter=0;scanView(); return; }
+  if(resultsType!=(page==BLE?BLE:WIFI) || scanError || count==0) {
+    txt(1,23,scanError?"Scan unavailable":"No results");
+    txt(1,35,"Click to scan");
+    footer("LEFT: back");
+    return;
+  }
+  ScanRow& r=rows[item];
+  txt(0,15,clipped(String(r.name),21));
+  if(signal) {
+    txt(0,26,String(r.rssi)+" dBm");
+    oled.drawRoundRect(0,38,128,11,2,ON);
+    int bars=constrain(map(r.rssi,-100,-30,0,122),0,122);
+    meter+=(bars-meter)*0.24f;
+    if(fabsf(bars-meter)<0.5f) meter=bars;
+    if(meter>=1) oled.fillRect(3,41,(int)roundf(meter),5,ON);
+  } else {
+    txt(0,27,String(r.rssi)+" dBm");
+    signalBars(102,48,r.rssi);
+    if(page==WIFI) txt(0,39,"CH "+String(r.channel));
+    else txt(0,39,"BLE advertisement");
+  }
+  footer(String(item+1)+"/"+String(count)+"  ^v  OK:scan");
+}
+// ----- Infrared tools (receive only) -----
+constexpr int IR_PULSES=160, IR_SLOTS=12, IR_HISTORY=8, IR_CONTROLS=5;
+enum IrScreen { IR_MENU, IR_LIVE, IR_WAVE, IR_LIBRARY, IR_RECENT, IR_REMOTE, IR_TEST };
+struct IrRecord {
+  uint16_t id,address,command,bits,pulseCount;
+  char protocol[16],name[20];
+  uint16_t us[IR_PULSES];
+};
+struct RemoteKey { uint16_t id,address,command; bool used; };
+struct RemoteConfig { uint32_t magic; RemoteKey keys[IR_CONTROLS]; bool enabled; };
+struct SavedIR { uint32_t magic; uint8_t count; IrRecord records[IR_SLOTS]; };
+Preferences irPrefs;
+SavedIR irLibrary={};
+RemoteConfig remoteConfig={};
+IrRecord lastIR={}, historyIR[IR_HISTORY]={};
+int historyCount=0, historyIndex=0, libIndex=0;
+IrScreen irScreen=IR_MENU;
+int irSelection=0, teachStep=-1;
+bool irDetail=false, irDeleteConfirm=false, flashOK=false;
+RemoteKey teachKeys[IR_CONTROLS]={};
+const Action remoteActions[]={UP,DOWN,LEFT,RIGHT,CLICK};
+const char* remoteLabels[]={"UP","DOWN","LEFT","RIGHT","SELECT"};
+const char* irMenuNames[]={"Live decoder","Waveform","Saved remotes","Signal history","Remote control","Remote tester"};
+const IrScreen irMenuPages[]={IR_LIVE,IR_WAVE,IR_LIBRARY,IR_RECENT,IR_REMOTE,IR_TEST};
+char irNotice[22]="";
+uint32_t noticeUntil=0, lastRemoteAction=0;
+Action pendingRemote=NONE;
+int waveZoom=0;
+float irHighlight=14.0f;
+// Explicit declarations for the Arduino sketch preprocessor.
+bool sameIR(const IrRecord& a,const IrRecord& b);
+bool keyMatches(const RemoteKey& key,const IrRecord& rec);
+void saveRecord(const IrRecord& rec);
+const IrRecord& historyAt(int i);
+void irRecordView(const IrRecord& r);
+void drawWave(const IrRecord& rec);
+bool handleIR(Action a);
+void setNotice(const char* value) {
+  snprintf(irNotice,sizeof(irNotice),"%s",value);
+  noticeUntil=millis()+1400;
+}
+bool noticeActive() { return (int32_t)(noticeUntil-millis())>0; }
+bool storeLibrary() {
+  return flashOK && irPrefs.putBytes("library",&irLibrary,sizeof(irLibrary))==sizeof(irLibrary);
+}
+bool storeRemote() {
+  return flashOK && irPrefs.putBytes("remote",&remoteConfig,sizeof(remoteConfig))==sizeof(remoteConfig);
+}
+void loadIR() {
+  flashOK=irPrefs.begin("pulseir",false);
+  if(!flashOK || irPrefs.getBytesLength("library")!=sizeof(irLibrary) ||
+     irPrefs.getBytes("library",&irLibrary,sizeof(irLibrary))!=sizeof(irLibrary) ||
+     irLibrary.magic!=0x49523331 || irLibrary.count>IR_SLOTS) {
+    memset(&irLibrary,0,sizeof(irLibrary));irLibrary.magic=0x49523331;
+  }
+  for(int i=0;i<irLibrary.count;i++) {
+    auto& r=irLibrary.records[i];
+    r.protocol[sizeof(r.protocol)-1]=0;r.name[sizeof(r.name)-1]=0;
+    r.pulseCount=min((int)r.pulseCount,IR_PULSES);
+  }
+  if(!flashOK || irPrefs.getBytesLength("remote")!=sizeof(remoteConfig) ||
+     irPrefs.getBytes("remote",&remoteConfig,sizeof(remoteConfig))!=sizeof(remoteConfig) ||
+     remoteConfig.magic!=0x52433331) {
+    memset(&remoteConfig,0,sizeof(remoteConfig));remoteConfig.magic=0x52433331;
+  }
+}
+bool sameIR(const IrRecord& a,const IrRecord& b) {
+  return a.id!=UNKNOWN && a.id==b.id && a.address==b.address && a.command==b.command;
+}
+bool keyMatches(const RemoteKey& key,const IrRecord& rec) {
+  return key.used && key.id==rec.id && key.address==rec.address && key.command==rec.command;
+}
+void saveRecord(const IrRecord& rec) {
+  if(!rec.pulseCount && !rec.bits) {setNotice("No signal yet");return;}
+  for(int i=0;i<irLibrary.count;i++) {
+    if(sameIR(rec,irLibrary.records[i])) {setNotice("Already saved");return;}
+  }
+  if(irLibrary.count>=IR_SLOTS) {setNotice("Library full");return;}
+  auto& slot=irLibrary.records[irLibrary.count];
+  slot=rec;snprintf(slot.name,sizeof(slot.name),"IR %02d",irLibrary.count+1);
+  irLibrary.count++;
+  if(!storeLibrary()) {irLibrary.count--;setNotice("Flash save failed");return;}
+  libIndex=irLibrary.count-1;setNotice("Saved to flash");
+}
+void deleteSelectedIR() {
+  if(libIndex<0 || libIndex>=irLibrary.count) return;
+  IrRecord backup=irLibrary.records[libIndex];
+  for(int i=libIndex;i+1<irLibrary.count;i++) irLibrary.records[i]=irLibrary.records[i+1];
+  irLibrary.count--;
+  if(!storeLibrary()) {
+    for(int i=irLibrary.count;i>libIndex;i--) irLibrary.records[i]=irLibrary.records[i-1];
+    irLibrary.records[libIndex]=backup;irLibrary.count++;
+    setNotice("Delete failed");return;
+  }
+  libIndex=constrain(libIndex,0,max(0,(int)irLibrary.count-1));
+  irDetail=false;setNotice("Deleted");
+}
+const IrRecord& historyAt(int i) {return historyIR[constrain(i,0,IR_HISTORY-1)];}
+void irFooter(const String& normal) {
+  if(noticeActive()) {
+    oled.fillRect(0,53,128,11,ON);
+    txt(2,56,irNotice,1,OFF);
+  } else footer(normal);
+}
+void rxBadge() {
+  if(irSeen && millis()-irLast<500) {
+    int r=2+(millis()-irLast)/120;
+    oled.drawCircle(122,5,r,ON);
+    oled.fillCircle(122,5,1,ON);
+  }
+}
+void irWaiting(const String& title) {
+  uint32_t phase=(millis()/100)%12;
+  for(int i=0;i<12;i++) {
+    float a=i*0.52359878f;
+    int x=19+(int)roundf(cosf(a)*10),y=32+(int)roundf(sinf(a)*10);
+    if(i==phase) oled.fillCircle(x,y,2,ON);else oled.drawPixel(x,y,ON);
+  }
+  txt(40,23,title);
+  txt(40,36,"Aim your remote");
+}
+void irRecordView(const IrRecord& r) {
+  txt(0,15,clipped(String(r.protocol),20));
+  txt(0,25,"ADDR 0x"+String(r.address,HEX));
+  txt(0,35,"CMD  0x"+String(r.command,HEX));
+  txt(0,45,String(r.bits)+" bits / "+String(r.pulseCount)+" pulses");
+}
+void drawWave(const IrRecord& rec) {
+  uint32_t total=0;
+  for(int i=0;i<rec.pulseCount;i++) total+=rec.us[i];
+  if(!total) {irWaiting("Waiting...");return;}
+  // Zoom into the start of the captured envelope; never imply carrier measurement.
+  uint32_t span=max((uint32_t)1,total/(1u<<waveZoom));
+  const int x0=3,x1=124,yHigh=24,yLow=40;
+  for(int x=x0;x<=x1;x+=15) oled.drawPixel(x,45,ON);
+  uint32_t revealAge=millis()-irLast;
+  int visible=x0+min(121,(int)(revealAge/2));
+  int prevX=x0,prevY=yHigh;
+  uint32_t sum=0;
+  for(int i=0;i<rec.pulseCount && sum<span;i++) {
+    int y=i%2?yLow:yHigh;
+    if(prevX<=visible) oled.drawLine(prevX,prevY,prevX,y,ON);
+    sum+=rec.us[i];
+    int x=x0+(int)((uint64_t)min(sum,span)*(x1-x0)/span);
+    if(prevX<=visible) oled.drawLine(prevX,y,min(x,visible),y,ON);
+    if(x>visible || x>=x1) break;
+    prevX=x;prevY=y;
+  }
+  txt(0,15,clipped(String(rec.protocol),12));
+  txt(78,15,String(span/1000)+"ms");
+  txt(0,45,String(rec.pulseCount)+" pulses  "+String(1<<waveZoom)+"x");
+}
+void irView() {
+  if(irScreen==IR_MENU) {
+    header("INFRARED");rxBadge();
+    int first=constrain(irSelection-1,0,2);
+    float yGoal=14+(irSelection-first)*9;
+    irHighlight+=(yGoal-irHighlight)*0.42f;
+    if(fabsf(yGoal-irHighlight)<0.55f) irHighlight=yGoal;
+    int hy=(int)roundf(irHighlight);
+    oled.fillRoundRect(0,hy,124,9,2,ON);
+    for(int row=0;row<4;row++) {
+      int idx=first+row,y=14+row*9;
+      bool covered=abs(y-hy)<=4;
+      txt(3,y+1,irMenuNames[idx],1,covered?OFF:ON);
+    }
+    oled.drawFastVLine(126,14,36,ON);
+    oled.fillRect(125,14+first*6,3,22,ON);
+    irFooter("^v browse  OK open");return;
+  }
+  if(irScreen==IR_LIVE) {
+    header("IR / live decoder");rxBadge();
+    if(!irSeen) irWaiting("Listening...");
+    else irRecordView(lastIR);
+    irFooter("OK save  LEFT back");
+  } else if(irScreen==IR_WAVE) {
+    header("IR / waveform");rxBadge();
+    if(!irSeen) irWaiting("Listening...");
+    else drawWave(lastIR);
+    irFooter("^v zoom  OK save");
+  } else if(irScreen==IR_LIBRARY || irScreen==IR_RECENT) {
+    bool saved=irScreen==IR_LIBRARY;
+    int n=saved?irLibrary.count:historyCount;
+    int index=saved?libIndex:historyIndex;
+    header(saved?"IR / saved library":"IR / recent signals");
+    if(!n) {
+      txt(2,23,saved?"No saved signals":"No signals yet");
+      txt(2,35,saved?"Use Live > OK":"Aim your remote");
+      irFooter("LEFT back");return;
+    }
+    const IrRecord& r=saved?irLibrary.records[index]:historyAt(index);
+    if(irDeleteConfirm) {
+      txt(0,18,"Delete this signal?");
+      txt(0,32,clipped(String(r.name),20));
+      irFooter("OK delete  LEFT no");return;
+    }
+    if(irDetail) {
+      if(saved) {oled.fillRect(0,0,128,9,OFF);txt(0,0,clipped(String(r.name),20));}
+      irRecordView(r);
+      irFooter(saved?"OK delete  LEFT back":"OK save  LEFT back");return;
+    }
+    oled.fillRect(0,0,128,9,OFF);
+    txt(0,0,String(saved?"SAVED ":"HISTORY ")+String(index+1)+"/"+String(n));
+    int first=constrain(index-1,0,max(0,n-3));
+    for(int j=0;j<3 && first+j<n;j++) {
+      int k=first+j,y=15+j*12;
+      const auto& entry=saved?irLibrary.records[k]:historyAt(k);
+      String line=saved?String(entry.name):String(entry.protocol)+"  "+String(entry.command,HEX);
+      if(k==index) {oled.fillRoundRect(0,y,128,11,2,ON);txt(3,y+2,clipped(line,20),1,OFF);}
+      else txt(3,y+2,clipped(line,20));
+    }
+    irFooter("^v browse  OK open");
+  } else if(irScreen==IR_REMOTE) {
+    header("IR / remote setup");
+    if(teachStep>=0) {
+      txt(0,15,"Press remote key:");
+      txt(4,26,remoteLabels[teachStep],2);
+      oled.drawRoundRect(0,45,128,7,2,ON);
+      if(teachStep) oled.fillRect(2,47,124*teachStep/IR_CONTROLS,3,ON);
+      irFooter("LEFT cancel");
+    } else {
+      txt(0,16,remoteConfig.enabled?"Remote: ON":"Remote: OFF");
+      txt(0,28,"OK learn 5 buttons");
+      txt(0,40,"RIGHT toggle");
+      irFooter("LEFT back");
+    }
+  } else {
+    header("IR / remote tester");
+    bool active=irSeen && millis()-irLast<650;
+    int r=active?9+(int)((millis()-irLast)/100):9;
+    oled.drawCircle(19,33,r,ON);
+    if(active) {oled.drawLine(13,33,17,37,ON);oled.drawLine(17,37,25,28,ON);}
+    else oled.drawCircle(19,33,2,ON);
+    txt(40,23,active?"SIGNAL RX":"Waiting...");
+    txt(40,36,"Total "+String(irCount));
+    irFooter("OK reset  LEFT back");
+  }
+}
+bool handleIR(Action a) {
+  if(irScreen==IR_MENU) {
+    if(a==LEFT) return false;
+    if(a==UP || a==DOWN) irSelection=(irSelection+(a==DOWN?1:5))%6;
+    else if(a==CLICK || a==RIGHT) {
+      transition(1);irScreen=irMenuPages[irSelection];
+      irDetail=false;irDeleteConfirm=false;teachStep=-1;
+    }
+    return true;
+  }
+  if(a==LEFT) {
+    if(teachStep>=0) teachStep=-1;
+    else if(irDeleteConfirm) irDeleteConfirm=false;
+    else if(irDetail) irDetail=false;
+    else {transition(-1);irScreen=IR_MENU;}
+    return true;
+  }
+  if(irScreen==IR_LIVE || irScreen==IR_WAVE) {
+    if(irScreen==IR_WAVE && (a==UP || a==DOWN)) waveZoom=constrain(waveZoom+(a==UP?1:-1),0,3);
+    else if(a==CLICK && irSeen) saveRecord(lastIR);
+  } else if(irScreen==IR_LIBRARY || irScreen==IR_RECENT) {
+    bool saved=irScreen==IR_LIBRARY;int& index=saved?libIndex:historyIndex;
+    int n=saved?irLibrary.count:historyCount;
+    if(n && !irDetail && (a==UP || a==DOWN)) index=(index+(a==DOWN?1:n-1))%n;
+    if(n && (a==CLICK || a==RIGHT)) {
+      if(irDeleteConfirm && a==CLICK) {deleteSelectedIR();irDeleteConfirm=false;}
+      else if(!irDetail) irDetail=true;
+      else if(a==CLICK && saved) irDeleteConfirm=true;
+      else if(a==CLICK) saveRecord(historyAt(index));
+    }
+  } else if(irScreen==IR_REMOTE && teachStep<0) {
+    if(a==CLICK) {memset(teachKeys,0,sizeof(teachKeys));teachStep=0;lastRemoteAction=millis();}
+    else if(a==RIGHT) {
+      bool ready=true;for(auto& k:remoteConfig.keys) if(!k.used) ready=false;
+      if(!ready) setNotice("Learn keys first");
+      else {
+        bool old=remoteConfig.enabled;remoteConfig.enabled=!old;
+        if(!storeRemote()) {remoteConfig.enabled=old;setNotice("Flash save failed");}
+      }
+    }
+  } else if(irScreen==IR_TEST && a==CLICK) {irCount=0;irSeen=false;}
+  return true;
+}
+void irSerial(const char* command) {
+  if(strcmp(command,"IRLIST")==0) {
+    for(int i=0;i<irLibrary.count;i++) {
+      auto& r=irLibrary.records[i];
+      Serial.printf("%d: %s %s %04x %04x\n",i+1,r.name,r.protocol,r.address,r.command);
+    }
+  } else if(strncmp(command,"IRNAME ",7)==0) {
+    char* end=nullptr;long slot=strtol(command+7,&end,10);
+    while(end && *end==' ') end++;
+    if(slot<1 || slot>irLibrary.count || !end || !*end) {Serial.println("IRNAME <slot> <name>");return;}
+    auto& r=irLibrary.records[slot-1];char old[sizeof(r.name)];memcpy(old,r.name,sizeof(old));
+    snprintf(r.name,sizeof(r.name),"%s",end);
+    if(!storeLibrary()) {memcpy(r.name,old,sizeof(old));Serial.println("Save failed");}
+    else Serial.println("Renamed");
+  } else if(strncmp(command,"IRRAW",5)==0) {
+    int slot=atoi(command+5);
+    if(slot<0 || slot>irLibrary.count) {Serial.println("Invalid slot");return;}
+    const auto& r=slot?irLibrary.records[slot-1]:lastIR;
+    Serial.printf("%s address=%04x command=%04x bits=%u, envelope us:\n",r.protocol,r.address,r.command,r.bits);
+    for(int i=0;i<r.pulseCount;i++) Serial.printf("%s%u",i?",":"",r.us[i]);
+    Serial.println();
+  }
+}
+void pollIR() {
+  if(!IrReceiver.decode()) return;
+  auto& d=IrReceiver.decodedIRData;
+  if(!(d.flags & IRDATA_FLAGS_IS_REPEAT) && !(d.flags & IRDATA_FLAGS_WAS_OVERFLOW)) {
+    lastIR={};
+    lastIR.id=(uint16_t)d.protocol;lastIR.address=d.address;lastIR.command=d.command;
+    lastIR.bits=d.numberOfBits;
+    const char* name=getProtocolString(d.protocol);
+    snprintf(lastIR.protocol,sizeof(lastIR.protocol),"%s",name?name:"Unknown");
+    // IRremote 4.6.1+: rawbuf[1] begins with a mark; index 0 is skipped.
+    int len=min((int)IrReceiver.irparams.rawlen-1,IR_PULSES);
+    lastIR.pulseCount=max(0,len);
+    for(int i=0;i<lastIR.pulseCount;i++) {
+      uint32_t value=(uint32_t)IrReceiver.irparams.rawbuf[i+1]*MICROS_PER_TICK;
+      lastIR.us[i]=min((uint32_t)65535,value);
+    }
+    irCount++;irSeen=true;irLast=millis();
+    if(page==INFRARED) lastInput=millis();
+    // RAM history (most recent at index zero).
+    if(!historyCount || !sameIR(lastIR,historyIR[0])) {
+      for(int i=min(historyCount,IR_HISTORY-1);i>0;i--) historyIR[i]=historyIR[i-1];
+      historyIR[0]=lastIR;historyCount=min(historyCount+1,IR_HISTORY);
+      historyIndex=constrain(historyIndex,0,historyCount-1);
+    }
+    if(page==INFRARED && irScreen==IR_REMOTE && teachStep>=0) {
+      if(lastIR.id==UNKNOWN) setNotice("Unknown protocol");
+      else if(millis()-lastRemoteAction>=250) {
+        bool duplicate=false;for(int i=0;i<teachStep;i++) if(keyMatches(teachKeys[i],lastIR)) duplicate=true;
+        if(duplicate) setNotice("Use a different key");
+        else {
+          teachKeys[teachStep++]={lastIR.id,lastIR.address,lastIR.command,true};
+          lastRemoteAction=millis();
+          if(teachStep==IR_CONTROLS) {
+            RemoteConfig backup=remoteConfig;
+            memcpy(remoteConfig.keys,teachKeys,sizeof(teachKeys));remoteConfig.enabled=true;
+            teachStep=-1;
+            if(storeRemote()) setNotice("Remote ready");
+            else {remoteConfig=backup;setNotice("Flash save failed");}
+          }
+        }
+      }
+    } else if(remoteConfig.enabled && (page!=INFRARED || irScreen==IR_MENU) &&
+              millis()-lastRemoteAction>=180) {
+      for(int i=0;i<IR_CONTROLS;i++) if(keyMatches(remoteConfig.keys[i],lastIR)) {
+        pendingRemote=remoteActions[i];lastRemoteAction=millis();break;
+      }
+    }
+  }
+  IrReceiver.resume();
+}
+
+void infoView() {
+  header("PULSE / system");
+  txt(0,15,"ESP32-S3  "+String(ESP.getCpuFreqMHz())+" MHz");
+  txt(0,26,"Flash "+String(ESP.getFlashChipSize()/1048576)+" MB");
+  txt(0,37,"Heap  "+String(ESP.getFreeHeap()/1024)+" KB");
+  txt(0,45,"IR RX  /  2.4 GHz");
+  footer("LEFT: back");
+}
+// ----- Aggregate Wi-Fi activity monitor -----
+struct Traffic { uint32_t management,data,control,total; };
+Traffic traffic={};
+portMUX_TYPE monitorMux=portMUX_INITIALIZER_UNLOCKED;
+volatile bool monitorRunning=false;
+int monitorChannel=1;
+uint32_t channelActivity[11]={};
+uint32_t dwellStart=0,sampleStart=0,lastTotal=0,packetRate=0;
+bool monitorError=false;
+
+Traffic trafficSnapshot();
+Traffic trafficSnapshot() {
+  portENTER_CRITICAL(&monitorMux);
+  Traffic t=traffic;
+  portEXIT_CRITICAL(&monitorMux);
+  return t;
+}
+void rxMonitor(void* buf,wifi_promiscuous_pkt_type_t type) {
+  if(!buf || type==WIFI_PKT_MISC) return;
+  auto* packet=(wifi_promiscuous_pkt_t*)buf;
+  if(packet->rx_ctrl.rx_state!=0 || packet->rx_ctrl.sig_len<4) return;
+  portENTER_CRITICAL(&monitorMux);
+  if(monitorRunning) {
+    traffic.total++;
+    if(type==WIFI_PKT_MGMT) traffic.management++;
+    else if(type==WIFI_PKT_DATA) traffic.data++;
+    else if(type==WIFI_PKT_CTRL) traffic.control++;
+  }
+  portEXIT_CRITICAL(&monitorMux);
+}
+void stopMonitor() {
+  portENTER_CRITICAL(&monitorMux);
+  monitorRunning=false;
+  portEXIT_CRITICAL(&monitorMux);
+  esp_wifi_set_promiscuous(false);
+  WiFi.mode(WIFI_OFF);
+}
+bool startMonitor(int channel) {
+  if(busy) return false;
+  monitorError=false;
+  if(!WiFi.mode(WIFI_STA)) {monitorError=true;return false;}
+  // Prevent automatic association; this tool only listens.
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false,false);
+  wifi_promiscuous_filter_t filter={};
+  filter.filter_mask=WIFI_PROMIS_FILTER_MASK_MGMT|WIFI_PROMIS_FILTER_MASK_DATA|WIFI_PROMIS_FILTER_MASK_CTRL;
+  if(esp_wifi_set_promiscuous_filter(&filter)!=ESP_OK ||
+     esp_wifi_set_promiscuous_rx_cb(rxMonitor)!=ESP_OK ||
+     esp_wifi_set_channel(channel,WIFI_SECOND_CHAN_NONE)!=ESP_OK) {
+    monitorError=true;stopMonitor();return false;
+  }
+  monitorChannel=channel;
+  portENTER_CRITICAL(&monitorMux);
+  traffic={};
+  monitorRunning=true;
+  portEXIT_CRITICAL(&monitorMux);
+  if(esp_wifi_set_promiscuous(true)!=ESP_OK) {
+    monitorError=true;stopMonitor();return false;
+  }
+  memset(channelActivity,0,sizeof(channelActivity));
+  dwellStart=sampleStart=millis();lastTotal=packetRate=0;
+  return true;
+}
+void setMonitorChannel(int next) {
+  if(esp_wifi_set_channel(next,WIFI_SECOND_CHAN_NONE)==ESP_OK) monitorChannel=next;
+  else monitorError=true;
+}
+void pollMonitor() {
+  if(!monitorRunning) return;
+  uint32_t now=millis();
+  Traffic t=trafficSnapshot();
+  if(page==CHANNELS && now-dwellStart>=500) {
+    channelActivity[monitorChannel-1]=(t.total-lastTotal)*1000/(now-dwellStart);
+    setMonitorChannel(monitorChannel%11+1);
+    dwellStart=now;lastTotal=t.total;
+  } else if(page==MONITOR && now-sampleStart>=1000) {
+    packetRate=(t.total-lastTotal)*1000/(now-sampleStart);
+    sampleStart=now;lastTotal=t.total;
+  }
+}
+void monitorView() {
+  header(page==CHANNELS?"CHANNEL ACTIVITY":"PACKET MONITOR");
+  if(monitorError || !monitorRunning) {
+    txt(2,23,"Monitor stopped");
+    txt(2,35,"Click to start");
+    footer("LEFT: back");return;
+  }
+  Traffic t=trafficSnapshot();
+  if(page==MONITOR) {
+    txt(0,14,"CH "+String(monitorChannel)+"   "+String(packetRate)+"/s");
+    txt(0,25,"MGMT "+String(t.management));
+    txt(0,35,"DATA "+String(t.data));
+    txt(0,45,"CTRL "+String(t.control));
+    footer("^v channel  OK stop");
+  } else {
+    uint32_t maximum=0;
+    for(int i=0;i<11;i++) if(channelActivity[i]>maximum) maximum=channelActivity[i];
+    for(int i=0;i<11;i++) {
+      int h=channelActivity[i]?max(1,(int)((uint64_t)channelActivity[i]*26/max((uint32_t)1,maximum))):0;
+      if(h) oled.fillRect(2+i*11,45-h,8,h,ON);
+      if(i+1==monitorChannel) oled.drawFastHLine(2+i*11,48,8,ON);
+    }
+    txt(0,14,"Peak "+String(maximum)+"/s");
+    footer("CH1-11   OK stop");
+  }
+}
+void pollSerial() {
+  static char command[64];static int used=0;
+  while(Serial.available()) {
+    char c=Serial.read();
+    if(c=='\r' || c=='\n') {
+      command[used]=0;
+      irSerial(command);
+      used=0;
+    } else if(used<(int)sizeof(command)-1) command[used++]=c;
+  }
+}
+
+void render() {
+  oled.clearDisplay();
+  oled.setTextWrap(false);
+  if(page<0) home();
+  else if(page==INFRARED) irView();
+  else if(page==INFO) infoView();
+  else if(page==MONITOR || page==CHANNELS) monitorView();
+  else resultsView();
+
+  // Horizontal smoothstep slide: both old and new screens are retained as
+  // native page-major SSD1306 bitmaps. No extra I2C transfers per frame.
+  if(animating) {
+    uint32_t elapsed=millis()-animStart;
+    if(elapsed>=ANIM_MS) animating=false;
+    else {
+      float t=(float)elapsed/ANIM_MS;
+      float ease=t*t*(3.0f-2.0f*t);
+      int margin=cardSlide?3:0, span=W-2*margin;
+      int shift=constrain((int)(span*ease),0,span);
+      memcpy(target,oled.getBuffer(),sizeof(target));
+      uint8_t* out=oled.getBuffer();
+      for(int p=0;p<H/8;p++) {
+        if(cardSlide && (p<2 || p>5)) continue;
+        int base=p*W+margin;
+        if(slideDir>0) {
+          memcpy(out+base,previous+base+shift,span-shift);
+          memcpy(out+base+span-shift,target+base,shift);
+        } else {
+          memcpy(out+base,target+base+span-shift,shift);
+          memcpy(out+base+shift,previous+base,span-shift);
+        }
+      }
+      if(cardSlide) oled.drawRoundRect(0,14,128,37,5,ON);
+    }
+  }
+  if(!haveSent || memcmp(lastSent,oled.getBuffer(),sizeof(lastSent))!=0) {
+    memcpy(lastSent,oled.getBuffer(),sizeof(lastSent));haveSent=true;
+    oled.display();
+  }
+}
+void putRow(int index,const String& name,int rssi,int channel) {
+  name.toCharArray(rows[index].name,sizeof(rows[index].name));
+  rows[index].rssi=rssi;
+  rows[index].channel=channel;
+}
+// Radio task owns the scan data while the UI shows an animated progress screen.
+// Completion queue synchronizes access before the UI reads the array.
+void radioWorker(void*) {
+  bool bleReady=false;
+  for(;;) {
+    int type;
+    if(xQueueReceive(jobs,&type,portMAX_DELAY)!=pdTRUE) continue;
+    ScanDone response={0,false};
+    if(type==BLE) {
+      if(!bleReady) { BLEDevice::init("PULSE"); bleReady=true; }
+      BLEScan* scanner=BLEDevice::getScan();
+      if(scanner) {
+        scanner->setActiveScan(false);
+        scanner->setInterval(100);
+        scanner->setWindow(80);
+        scanner->clearResults();
+        BLEScanResults* found=scanner->start(4,false);
+        if(found) {
+          response.count=min((int)found->getCount(),MAX_RESULTS);
+          for(int i=0;i<response.count;i++) {
+            BLEAdvertisedDevice d=found->getDevice(i);
+            String name=d.haveName()?String(d.getName().c_str()):String(d.getAddress().toString().c_str());
+            putRow(i,name,d.getRSSI(),0);
+          }
+        } else response.error=true;
+        scanner->clearResults();
+      } else response.error=true;
+    } else {
+      WiFi.mode(WIFI_STA);
+      // Passive network discovery only (no probe requests).
+      int n=WiFi.scanNetworks(false,true,true,250);
+      if(n<0) response.error=true;
+      else {
+        response.count=min(n,MAX_RESULTS);
+        for(int i=0;i<response.count;i++) {
+          String name=WiFi.SSID(i);
+          putRow(i,name.length()?name:"(hidden network)",WiFi.RSSI(i),WiFi.channel(i));
+        }
+      }
+      WiFi.scanDelete();
+      WiFi.mode(WIFI_OFF);
+    }
+    // Sort strongest first, without retaining a scan history.
+    for(int i=1;i<response.count;i++) {
+      ScanRow key=rows[i];
+      int j=i-1;
+      while(j>=0 && rows[j].rssi<key.rssi) {rows[j+1]=rows[j];j--;}
+      rows[j+1]=key;
+    }
+    xQueueSend(done,&response,portMAX_DELAY);
+  }
+}
+bool startScan(int type) {
+  if(busy) return false;
+  count=0; item=0; scanError=false;
+  scanType=type; resultsType=type; scanStarted=millis();
+  if(!jobs || !done || xQueueSend(jobs,&type,0)!=pdTRUE) {
+    scanError=true; return false;
+  }
+  busy=true;
+  return true;
+}
+void pollScan() {
+  ScanDone r;
+  if(busy && xQueueReceive(done,&r,0)==pdTRUE) {
+    busy=false;
+    count=r.count;
+    item=0;
+    scanError=r.error;
+    lastInput=millis();
+  }
+}
+Action getAction() {
+  static bool rawClick=false, stableClick=false;
+  static uint32_t clickChanged=0;
+  static Action held=NONE;
+  static uint32_t nextRepeat=0;
+  uint32_t now=millis();
+  bool c=digitalRead(JOY_SW)==LOW;
+  if(c!=rawClick) {rawClick=c;clickChanged=now;}
+  if(rawClick!=stableClick && now-clickChanged>=25) {
+    stableClick=rawClick;
+    if(stableClick) return CLICK;
+  }
+  static int sx=centerX,sy=centerY;
+  sx=(sx+analogRead(JOY_X))/2;sy=(sy+analogRead(JOY_Y))/2;
+  int dx=(sx-centerX)*(INVERT_X?-1:1);
+  int dy=(sy-centerY)*(INVERT_Y?-1:1);
+  Action a=NONE;
+  int threshold=held==NONE?DEADZONE:DEADZONE-150;
+  if(abs(dx)>threshold || abs(dy)>threshold) {
+    if(abs(dx)>abs(dy)) a=dx<0?LEFT:RIGHT;
+    else a=dy<0?UP:DOWN;
+  }
+  // Release to center before repeating horizontal actions, so RIGHT opens
+  // an app only once. Vertical navigation supports hold-to-scroll.
+  if(a!=held) {
+    held=a; nextRepeat=now+340;
+    return a;
+  }
+  if((a==UP || a==DOWN) && (int32_t)(now-nextRepeat)>=0) {
+    nextRepeat=now+240;return a;
+  }
+  return NONE;
+}
+void handle(Action a) {
+  if(a==NONE) return;
+  lastInput=millis();
+  if(dimmed) {oled.dim(false);dimmed=false;}
+  if(page==INFRARED && handleIR(a)) return;
+  if(page<0) {
+    if(a==UP || a==DOWN) {
+      cardTransition(a==DOWN?1:-1);
+      selected=(selected+(a==DOWN?1:APP_COUNT-1))%APP_COUNT;
+    } else if(a==CLICK || a==RIGHT) {
+      if(busy && selected!=INFO && selected!=INFRARED) return;
+      transition(1);
+      page=selected;item=0;
+      if(page==INFRARED) {irScreen=IR_MENU;irDetail=false;irDeleteConfirm=false;teachStep=-1;}
+      if(page==BLE || page==WIFI || page==SIGNAL) startScan(page==BLE?BLE:WIFI);
+      else if(page==MONITOR || page==CHANNELS) startMonitor(1);
+    }
+  } else if(a==LEFT) {
+    if(monitorRunning) stopMonitor();
+    transition(-1);page=-1;
+  } else if(page==MONITOR || page==CHANNELS) {
+    if(a==CLICK) {
+      if(monitorRunning) stopMonitor();
+      else startMonitor(page==CHANNELS?1:monitorChannel);
+    } else if(page==MONITOR && monitorRunning && (a==UP || a==DOWN)) {
+      setMonitorChannel((monitorChannel-1+(a==UP?10:1))%11+1);
+    }
+  } else if(page==BLE || page==WIFI || page==SIGNAL) {
+    if(!busy && (a==CLICK || a==RIGHT)) startScan(page==BLE?BLE:WIFI);
+    else if(!busy && count>0 && (a==UP || a==DOWN)) {
+      transition(a==DOWN?1:-1);
+      item=(item+(a==DOWN?1:count-1))%count;
+    }
+  }
+}
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(SDA_PIN,SCL_PIN);
+  if(!oled.begin(SSD1306_SWITCHCAPVCC,OLED_ADDR,false,false)) {
+    Serial.println("OLED allocation/initialization failed");
+    while(true) delay(1000);
+  }
+  oled.setTextWrap(false);
+  pinMode(JOY_SW,INPUT_PULLUP);
+  analogReadResolution(12);
+  // Hold joystick at rest while booting.
+  delay(160);
+  int32_t sx=0,sy=0;
+  for(int i=0;i<32;i++){sx+=analogRead(JOY_X);sy+=analogRead(JOY_Y);delay(4);}
+  centerX=sx/32;centerY=sy/32;
+  IrReceiver.begin(IR_PIN,DISABLE_LED_FEEDBACK);
+  loadIR();
+  jobs=xQueueCreate(1,sizeof(int));
+  done=xQueueCreate(1,sizeof(ScanDone));
+  if(jobs && done && xTaskCreate(radioWorker,"pulse-radio",8192,nullptr,1,nullptr)!=pdPASS) {
+    vQueueDelete(jobs);vQueueDelete(done);jobs=nullptr;done=nullptr;
+  }
+  splash();
+  lastInput=millis();
+  render();
+}
+void loop() {
+  pollIR();
+  pollScan();
+  pollMonitor();
+  pollSerial();
+  Action a=getAction();
+  if(a==NONE && pendingRemote!=NONE) a=pendingRemote;
+  pendingRemote=NONE;
+  if(a!=NONE) handle(a);
+  if(!dimmed && !busy && !monitorRunning && millis()-lastInput>30000) {
+    oled.dim(true);dimmed=true;
+  }
+  if(dimmed && millis()-lastInput<30000) {oled.dim(false);dimmed=false;}
+  if(a!=NONE || millis()-lastFrame>=(dimmed?100:26)) {
+    lastFrame=millis();
+    render();
+  }
+  delay(2);
+}
