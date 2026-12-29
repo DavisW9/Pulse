@@ -1,6 +1,8 @@
 # PULSE
 
-A DIY pocket-sized ESP32-S3 wireless and infrared toolkit with a monochrome OLED interface. Built around inexpensive maker components, using Arduino IDE.
+A DIY ESP32-S3 pocket multitool for Wi-Fi and BLE diagnostics, infrared exploration, and electronics experiments — with an animated OLED interface and joystick navigation.
+
+Build PULSE from affordable maker components using Arduino IDE.
 
 ![Hardware: ESP32-S3, SSD1306, joystick and IR receiver](docs/wiring.svg)
 
