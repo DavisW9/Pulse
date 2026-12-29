@@ -25,6 +25,19 @@ PULSE is an independent maker project. It is not affiliated with commercial hand
 | 3.3 V-compatible demodulating infrared receiver | 1 |
 | Breadboard or perfboard, jumper wires, USB cable | As needed |
 
+## Required Arduino libraries
+
+Install these from **Tools → Manage Libraries** (or the Library Manager sidebar):
+
+| Library | Required version |
+|---|---|
+| [Adafruit SSD1306](https://github.com/adafruit/Adafruit_SSD1306) | Current compatible release |
+| [Adafruit GFX Library](https://github.com/adafruit/Adafruit-GFX-Library) | Current compatible release |
+| [Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO) | Current compatible release |
+| [IRremote](https://github.com/Arduino-IRremote/Arduino-IRremote) by Armin Joachimsmeyer | 4.6.1 or newer (4.x) |
+
+In **Boards Manager**, install **esp32 by Espressif Systems** (3.x) and select **ESP32S3 Dev Module**. WiFi, BLE, Wire, Preferences and FreeRTOS are included in the ESP32 package; no separate installations are needed.
+
 ## Quick start
 
 1. Follow the [build and wiring guide](docs/BUILD.md).
