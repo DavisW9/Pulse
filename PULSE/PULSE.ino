@@ -1,8 +1,8 @@
-// PULSE 3.1 — pocket wireless diagnostics
+// PULSE 3.2-dev — pocket wireless diagnostics
 // ESP32-S3 + SSD1306 128x64 + analog joystick + IR receiver.
 // Arduino-ESP32 3.x, Adafruit GFX, Adafruit SSD1306, IRremote 4.6.1 or later.
 // Wi-Fi/BLE scans and monitor are passive; IR is receive-only.
-// Public edition: aggregate network diagnostics only.
+// Public edition: aggregate network diagnostics and local Bluetooth text only.
 #define DECODE_NEC
 #define DECODE_SONY
 #define DECODE_SAMSUNG
@@ -20,6 +20,9 @@
 #include <esp_wifi.h>
 #include <BLEDevice.h>
 #include <BLEScan.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include <atomic>
 #define RAW_BUFFER_LENGTH 200
 #include <IRremote.hpp>
 #include <Preferences.h>
@@ -38,11 +41,11 @@ constexpr uint16_t W=128, H=64;
 Adafruit_SSD1306 oled(W,H,&Wire,-1);
 constexpr uint16_t ON=SSD1306_WHITE, OFF=SSD1306_BLACK;
 
-enum App : int { BLE=0, WIFI, INFRARED, SIGNAL, INFO, MONITOR, CHANNELS, APP_COUNT };
+enum App : int { BLE=0, WIFI, INFRARED, SIGNAL, INFO, MONITOR, CHANNELS, GRAPH, TERMINAL, SETTINGS, APP_COUNT };
 enum Action : int { NONE=0, UP, DOWN, LEFT, RIGHT, CLICK };
-const char* appName[]={"Bluetooth LE","Wi-Fi","Infrared","Signal meter","Device info","Packet monitor","Channel scan"};
-const char* appDesc[]={"Nearby devices","Nearby Wi-Fi","IR toolkit","Wi-Fi RSSI","About PULSE","Live RX stats","2.4 GHz activity"};
-struct ScanRow { char name[40]; int rssi; int channel; };
+const char* appName[]={"Bluetooth LE","Wi-Fi","Infrared","Signal meter","Device info","Packet monitor","Channel scan","Signal graph","BLE terminal","Settings"};
+const char* appDesc[]={"Nearby devices","Nearby Wi-Fi","IR toolkit","Wi-Fi RSSI","About PULSE","Live RX stats","2.4 GHz activity","Live Wi-Fi RSSI","Bluetooth text","Display & control"};
+struct ScanRow { char name[40]; int rssi; int channel; uint8_t bssid[6]; };
 struct ScanDone { int count; bool error; };
 ScanRow rows[MAX_RESULTS];
 QueueHandle_t jobs=nullptr, done=nullptr;
@@ -60,6 +63,27 @@ bool animating=false;
 int slideDir=1;
 uint32_t animStart=0;
 constexpr uint32_t ANIM_MS=240;
+bool bleReady=false;
+struct UiSettings { uint8_t brightness, timeoutIndex, animate, invert, flipX, flipY; };
+UiSettings ui={2,2,1,0,0,0};
+constexpr uint32_t dimTimeouts[]={0,15000,30000,60000};
+Preferences uiPrefs;
+bool uiPrefsReady=false;
+void applyDisplay();
+void openGraph();
+void graphView();
+void handleGraph(Action a);
+void pollGraph();
+void graphSample();
+void pollTerminal();
+void terminalView();
+void handleTerminal(Action a);
+void stopTerminal();
+void terminalSerial(const char* command);
+void settingsView();
+void handleSettings(Action a);
+void pollSettings();
+void loadUI();
 Action getAction();
 void handle(Action a);
 
@@ -74,6 +98,7 @@ String clipped(const String& s,int n) {
   return n>1 ? s.substring(0,n-1)+"~" : s.substring(0,n);
 }
 void transition(int direction) {
+  if(!ui.animate) {animating=false;cardSlide=false;return;}
   memcpy(previous,oled.getBuffer(),sizeof(previous));
   slideDir=direction>=0?1:-1;
   animStart=millis();
@@ -146,25 +171,33 @@ void splash() {
       oled.drawLine(pts[progress][0],pts[progress][1],x,y,ON);
     }
     if(e>240) txt(34,38,"PULSE",2);
-    if(e>600) txt(28,56,"WIRELESS 3.1");
+    if(e>600) txt(16,56,"WIRELESS 3.2 DEV");
     oled.display();
     delay(2);
   }
 }
+const char* launcherLabels[]={"BLE","WiFi","IR","RSSI","Info","Pkt","Chan","Graph","Text","Prefs"};
+float tileX=1,tileY=14;
+int launcherVisualPage=-1;
 void home() {
   txt(0,0,"PULSE");
-  txt(104,0,"3.1");
+  txt(86,0,"3.2 DEV");
   oled.drawFastHLine(0,10,W,ON);
-  oled.drawRoundRect(0,14,128,37,5,ON);
-  icon(selected,5,17);
-  txt(40,20,appName[selected]);
-  txt(40,33,appDesc[selected]);
-  for(int i=0;i<APP_COUNT;i++) {
-    if(i==selected) oled.fillRoundRect(33+i*8,56,6,4,2,ON);
-    else oled.drawCircle(36+i*8,58,1,ON);
+  int lp=selected/6,first=lp*6;
+  for(int i=0;i<6 && first+i<APP_COUNT;i++) {
+    int x=1+(i%3)*42,y=14+(i/3)*19;
+    oled.drawRoundRect(x,y,40,17,2,ON);
+    String label=launcherLabels[first+i];
+    txt(x+(40-label.length()*6)/2,y+5,label);
   }
-  txt(0,56,"^v");
-  txt(104,56,busy?"BUSY":">OK");
+  int pos=selected%6;
+  float goalX=1+42*(pos%3),goalY=14+19*(pos/3);
+  if(lp!=launcherVisualPage || !ui.animate) {tileX=goalX;tileY=goalY;launcherVisualPage=lp;}
+  else {tileX+=(goalX-tileX)*0.42f;tileY+=(goalY-tileY)*0.42f;}
+  int hx=roundf(tileX),hy=roundf(tileY);
+  oled.drawRoundRect(hx+1,hy+1,38,15,2,ON);
+  oled.drawFastHLine(hx+3,hy+15,34,ON);
+  footer(clipped(String(appName[selected]),16)+" "+String(lp+1)+"/"+String((APP_COUNT+5)/6));
 }
 void scanView() {
   header(scanType==BLE?"BLE / scanning":"Wi-Fi / scanning");
@@ -677,13 +710,302 @@ void monitorView() {
     footer("CH1-11   OK stop");
   }
 }
+// ----- Software-only 3.2 tools -----
+
+// Graph data is volatile and tracks one selected local Wi-Fi access point.
+constexpr int GRAPH_POINTS=60;
+int16_t graphSamples[GRAPH_POINTS];
+int graphUsed=0;
+bool graphSelected=false, graphPaused=false;
+uint8_t graphTarget[6]={};
+char graphName[40]={};
+uint32_t nextGraphScan=0;
+bool startScan(int type);
+void graphAppend(int rssi) {
+  if(graphUsed<GRAPH_POINTS) graphSamples[graphUsed++]=rssi;
+  else {
+    memmove(graphSamples,graphSamples+1,(GRAPH_POINTS-1)*sizeof(graphSamples[0]));
+    graphSamples[GRAPH_POINTS-1]=rssi;
+  }
+}
+void openGraph() {
+  graphSelected=false;graphPaused=false;graphUsed=0;item=0;
+  startScan(WIFI);
+}
+void graphSample() {
+  if(page!=GRAPH || !graphSelected) return;
+  int rssi=-127; // Missing observation: draw a gap, not a fake signal.
+  for(int i=0;i<count;i++) {
+    if(memcmp(rows[i].bssid,graphTarget,6)==0) {rssi=rows[i].rssi;break;}
+  }
+  graphAppend(rssi);nextGraphScan=millis()+2500;
+}
+void pollGraph() {
+  if(page==GRAPH && graphSelected && !graphPaused && !busy &&
+     (int32_t)(millis()-nextGraphScan)>=0) {
+    if(!startScan(WIFI)) nextGraphScan=millis()+2500;
+  }
+}
+void handleGraph(Action a) {
+  if(!graphSelected) {
+    if(busy) return;
+    if(count && (a==UP || a==DOWN)) item=(item+(a==DOWN?1:count-1))%count;
+    else if(a==CLICK || a==RIGHT) {
+      if(!count || scanError) {startScan(WIFI);return;}
+      memcpy(graphTarget,rows[item].bssid,6);
+      snprintf(graphName,sizeof(graphName),"%s",rows[item].name);
+      graphUsed=0;graphAppend(rows[item].rssi);
+      graphSelected=true;graphPaused=false;nextGraphScan=millis()+2500;
+      transition(1);
+    }
+  } else if(a==CLICK || a==RIGHT) {
+    graphPaused=!graphPaused;nextGraphScan=millis();
+  }
+}
+void graphView() {
+  header("WI-FI / LIVE RSSI");
+  if(!graphSelected) {
+    if(busy) {scanView();return;}
+    if(!count || scanError) {
+      txt(1,23,"No results");footer("OK scan  LEFT back");return;
+    }
+    txt(1,15,"Select your AP");
+    txt(1,28,clipped(String(rows[item].name),21));
+    txt(1,40,String(rows[item].rssi)+" dBm   "+String(item+1)+"/"+String(count));
+    footer("^v browse  OK track");return;
+  }
+  txt(1,14,clipped(String(graphName),15));
+  if(graphUsed && graphSamples[graphUsed-1]!=-127)
+    txt(94,14,String(graphSamples[graphUsed-1]));
+  else txt(99,14,"--");
+  for(int y=24;y<=48;y+=6) for(int x=2;x<126;x+=7) oled.drawPixel(x,y,ON);
+  int px=-1,py=0;
+  for(int i=0;i<graphUsed;i++) {
+    int x=3+(GRAPH_POINTS-graphUsed+i)*2;
+    if(graphSamples[i]==-127) {px=-1;continue;}
+    int y=constrain(map(graphSamples[i],-100,-30,48,23),23,48);
+    if(px>=0) oled.drawLine(px,py,x,y,ON);
+    else oled.drawPixel(x,y,ON);
+    px=x;py=y;
+  }
+  if(busy && !graphPaused) oled.fillCircle(125,5,1,ON);
+  footer(graphPaused?"Paused  OK resume":"dBm  OK pause <back");
+}
+
+// Bluetooth text terminal, a local Nordic UART GATT *peripheral*.
+// Explicit activation only. Incoming bytes are displayed as text, never executed.
+static const char* UART_SERVICE="6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
+static const char* UART_RX="6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
+static const char* UART_TX="6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
+BLEServer* termServer=nullptr;
+BLECharacteristic* termTx=nullptr;
+QueueHandle_t termInbox=nullptr;
+struct TerminalMessage {char line[21];};
+std::atomic<bool> termActive{false},termConnected{false},termRestart{false};
+char termLine[21]="";
+char termStatus[22]="";
+int termPreset=0;
+const char* termPresets[]={"Hello from PULSE","PING","READY","Thank you"};
+constexpr int TERM_PRESETS=4;
+class PulseServerCallbacks:public BLEServerCallbacks {
+  void onConnect(BLEServer* server) override {
+    if(!termActive.load()) {server->disconnect(server->getConnId());return;}
+    termConnected.store(true);termRestart.store(false);
+  }
+  void onDisconnect(BLEServer*) override {
+    termConnected.store(false);
+    if(termActive.load()) termRestart.store(true);
+  }
+};
+class PulseRxCallbacks:public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* characteristic) override {
+    if(!termActive.load() || !termInbox) return;
+    auto value=characteristic->getValue();
+    TerminalMessage m={};
+    int n=min((int)value.length(),20);
+    for(int i=0;i<n;i++) {
+      unsigned char c=value[i];
+      m.line[i]=(c>=32 && c<127)?(char)c:' ';
+    }
+    xQueueOverwrite(termInbox,&m);
+  }
+};
+PulseServerCallbacks termServerCallbacks;
+PulseRxCallbacks termRxCallbacks;
+bool startTerminal() {
+  if(busy) return false;
+  if(!termInbox) termInbox=xQueueCreate(1,sizeof(TerminalMessage));
+  if(!termInbox) {snprintf(termStatus,sizeof(termStatus),"Queue unavailable");return false;}
+  if(!bleReady) {BLEDevice::init("PULSE");bleReady=true;}
+  if(!termServer) {
+    termServer=BLEDevice::createServer();
+    if(!termServer) return false;
+    termServer->setCallbacks(&termServerCallbacks);
+    BLEService* service=termServer->createService(UART_SERVICE);
+    termTx=service->createCharacteristic(UART_TX,BLECharacteristic::PROPERTY_NOTIFY);
+    termTx->addDescriptor(new BLE2902());
+    BLECharacteristic* rx=service->createCharacteristic(UART_RX,BLECharacteristic::PROPERTY_WRITE|BLECharacteristic::PROPERTY_WRITE_NR);
+    rx->setCallbacks(&termRxCallbacks);
+    service->start();
+    BLEDevice::getAdvertising()->addServiceUUID(UART_SERVICE);
+  }
+  if(!termTx) return false;
+  xQueueReset(termInbox);termLine[0]=0;termStatus[0]=0;
+  termRestart.store(false);termActive.store(true);
+  BLEDevice::getAdvertising()->start();
+  return true;
+}
+void stopTerminal() {
+  termActive.store(false);termRestart.store(false);
+  if(bleReady && termServer) {
+    BLEDevice::getAdvertising()->stop();
+    if(termConnected.load()) termServer->disconnect(termServer->getConnId());
+  }
+  termConnected.store(false);termLine[0]=0;
+}
+void terminalSend(const char* input) {
+  if(!termActive.load() || !termConnected.load() || !termTx) {
+    snprintf(termStatus,sizeof(termStatus),"No client");return;
+  }
+  char line[21]={};
+  size_t n=min(strlen(input),(size_t)20);
+  for(size_t i=0;i<n;i++) {
+    unsigned char c=input[i];line[i]=(c>=32 && c<127)?(char)c:' ';
+  }
+  if(n) {
+    termTx->setValue((uint8_t*)line,n);termTx->notify();
+    snprintf(termStatus,sizeof(termStatus),"Sent %u bytes",(unsigned)n);
+  }
+}
+void terminalSerial(const char* command) {
+  if(page==TERMINAL && strncmp(command,"BLETEXT ",8)==0) terminalSend(command+8);
+}
+void pollTerminal() {
+  if(page!=TERMINAL || !termActive.load()) return;
+  if(termRestart.exchange(false) && !termConnected.load()) BLEDevice::getAdvertising()->start();
+  TerminalMessage m;
+  if(termInbox && xQueueReceive(termInbox,&m,0)==pdTRUE) {
+    snprintf(termLine,sizeof(termLine),"%s",m.line);
+    Serial.print("BLE RX: ");Serial.println(termLine);
+    lastInput=millis();
+  }
+}
+void terminalView() {
+  header("BLE / TEXT UART");
+  if(!termActive.load()) {
+    txt(1,16,"Local text only");
+    txt(1,28,"Not a secure channel");
+    txt(1,40,termStatus[0]?termStatus:"OK enable NUS");
+    footer("LEFT: back");return;
+  }
+  if(!termConnected.load()) {
+    txt(1,17,"Waiting for client");
+    txt(1,29,"Device: PULSE");
+    txt(1,41,"Nordic UART");
+    footer("OK stop  LEFT back");return;
+  }
+  txt(1,14,termLine[0]?clipped(String(termLine),20):"RX: waiting");
+  txt(1,27,"> "+String(termPresets[termPreset]));
+  txt(1,40,termStatus[0]?termStatus:"USB: BLETEXT ...");
+  footer("^v text  OK send");
+}
+void handleTerminal(Action a) {
+  if(a==UP || a==DOWN) termPreset=(termPreset+(a==DOWN?1:TERM_PRESETS-1))%TERM_PRESETS;
+  else if(a==CLICK) {
+    if(!termActive.load()) {
+      if(!startTerminal()) snprintf(termStatus,sizeof(termStatus),"BLE unavailable");
+    } else if(!termConnected.load()) stopTerminal();
+    else terminalSend(termPresets[termPreset]);
+  }
+}
+
+// Display and joystick preferences are saved locally, with no extra hardware.
+int settingsIndex=0;
+const char* settingNames[]={"Brightness","Dim timer","Animations","Invert OLED","Flip X","Flip Y","Calibrate"};
+constexpr int SETTINGS_COUNT=7;
+uint32_t calibrationAt=0,settingsNoticeUntil=0;
+char settingsNotice[22]="";
+void settingsMessage(const char* m) {
+  snprintf(settingsNotice,sizeof(settingsNotice),"%s",m);
+  settingsNoticeUntil=millis()+1500;
+}
+void loadUI() {
+  uiPrefsReady=uiPrefs.begin("pulse-ui",false);
+  if(uiPrefsReady && uiPrefs.getBytesLength("v1")==sizeof(ui)) {
+    UiSettings candidate;
+    if(uiPrefs.getBytes("v1",&candidate,sizeof(candidate))==sizeof(candidate) &&
+       candidate.brightness<4 && candidate.timeoutIndex<4 &&
+       candidate.animate<2 && candidate.invert<2 && candidate.flipX<2 && candidate.flipY<2) ui=candidate;
+  }
+}
+void saveUI() {
+  if(!uiPrefsReady || uiPrefs.putBytes("v1",&ui,sizeof(ui))!=sizeof(ui))
+    settingsMessage("Not saved to flash");
+  else settingsMessage("Saved");
+}
+void applyDisplay() {
+  const uint8_t levels[]={32,96,160,255};
+  oled.ssd1306_command(SSD1306_SETCONTRAST);
+  oled.ssd1306_command(dimmed?0:levels[ui.brightness]);
+  oled.invertDisplay(ui.invert!=0);
+}
+String settingValue(int i) {
+  switch(i) {
+    case 0:return String((ui.brightness+1)*25)+"%";
+    case 1:return ui.timeoutIndex?String(dimTimeouts[ui.timeoutIndex]/1000)+"s":"Off";
+    case 2:return ui.animate?"On":"Off";
+    case 3:return ui.invert?"On":"Off";
+    case 4:return ui.flipX?"On":"Off";
+    case 5:return ui.flipY?"On":"Off";
+    default:return "Run";
+  }
+}
+void settingsView() {
+  header("PULSE / SETTINGS");
+  int start=constrain(settingsIndex-1,0,SETTINGS_COUNT-4);
+  for(int i=0;i<4;i++) {
+    int index=start+i,y=14+9*i;bool active=index==settingsIndex;
+    if(active) oled.fillRoundRect(0,y,128,9,2,ON);
+    uint16_t color=active?OFF:ON;
+    txt(3,y+1,settingNames[index],1,color);
+    String v=settingValue(index);txt(126-v.length()*6,y+1,v,1,color);
+  }
+  if(calibrationAt) footer("Release joystick...");
+  else if((int32_t)(settingsNoticeUntil-millis())>0) footer(settingsNotice);
+  else footer("^v browse  OK change");
+}
+void handleSettings(Action a) {
+  if(a==UP || a==DOWN) settingsIndex=(settingsIndex+(a==DOWN?1:SETTINGS_COUNT-1))%SETTINGS_COUNT;
+  else if(a==CLICK || a==RIGHT) {
+    switch(settingsIndex) {
+      case 0:ui.brightness=(ui.brightness+1)%4;break;
+      case 1:ui.timeoutIndex=(ui.timeoutIndex+1)%4;break;
+      case 2:ui.animate^=1;break;
+      case 3:ui.invert^=1;break;
+      case 4:ui.flipX^=1;break;
+      case 5:ui.flipY^=1;break;
+      case 6:calibrationAt=millis()+900;return;
+    }
+    applyDisplay();saveUI();
+  }
+}
+void pollSettings() {
+  if(calibrationAt && (int32_t)(millis()-calibrationAt)>=0) {
+    int32_t sx=0,sy=0;
+    for(int i=0;i<16;i++) {sx+=analogRead(JOY_X);sy+=analogRead(JOY_Y);}
+    centerX=sx/16;centerY=sy/16;calibrationAt=0;
+    settingsMessage("Recalibrated");
+  }
+}
+
 void pollSerial() {
   static char command[64];static int used=0;
   while(Serial.available()) {
     char c=Serial.read();
     if(c=='\r' || c=='\n') {
       command[used]=0;
-      irSerial(command);
+      if(strncmp(command,"BLETEXT ",8)==0) terminalSerial(command);
+      else irSerial(command);
       used=0;
     } else if(used<(int)sizeof(command)-1) command[used++]=c;
   }
@@ -696,6 +1018,9 @@ void render() {
   else if(page==INFRARED) irView();
   else if(page==INFO) infoView();
   else if(page==MONITOR || page==CHANNELS) monitorView();
+  else if(page==GRAPH) graphView();
+  else if(page==TERMINAL) terminalView();
+  else if(page==SETTINGS) settingsView();
   else resultsView();
 
   // Horizontal smoothstep slide: both old and new screens are retained as
@@ -733,11 +1058,11 @@ void putRow(int index,const String& name,int rssi,int channel) {
   name.toCharArray(rows[index].name,sizeof(rows[index].name));
   rows[index].rssi=rssi;
   rows[index].channel=channel;
+  memset(rows[index].bssid,0,6);
 }
 // Radio task owns the scan data while the UI shows an animated progress screen.
 // Completion queue synchronizes access before the UI reads the array.
 void radioWorker(void*) {
-  bool bleReady=false;
   for(;;) {
     int type;
     if(xQueueReceive(jobs,&type,portMAX_DELAY)!=pdTRUE) continue;
@@ -771,6 +1096,8 @@ void radioWorker(void*) {
         for(int i=0;i<response.count;i++) {
           String name=WiFi.SSID(i);
           putRow(i,name.length()?name:"(hidden network)",WiFi.RSSI(i),WiFi.channel(i));
+          const uint8_t* address=WiFi.BSSID(i);
+          if(address) memcpy(rows[i].bssid,address,6);
         }
       }
       WiFi.scanDelete();
@@ -803,6 +1130,7 @@ void pollScan() {
     count=r.count;
     item=0;
     scanError=r.error;
+    if(page==GRAPH && graphSelected) graphSample();
     lastInput=millis();
   }
 }
@@ -820,8 +1148,8 @@ Action getAction() {
   }
   static int sx=centerX,sy=centerY;
   sx=(sx+analogRead(JOY_X))/2;sy=(sy+analogRead(JOY_Y))/2;
-  int dx=(sx-centerX)*(INVERT_X?-1:1);
-  int dy=(sy-centerY)*(INVERT_Y?-1:1);
+  int dx=(sx-centerX)*((INVERT_X^bool(ui.flipX))?-1:1);
+  int dy=(sy-centerY)*((INVERT_Y^bool(ui.flipY))?-1:1);
   Action a=NONE;
   int threshold=held==NONE?DEADZONE:DEADZONE-150;
   if(abs(dx)>threshold || abs(dy)>threshold) {
@@ -842,23 +1170,30 @@ Action getAction() {
 void handle(Action a) {
   if(a==NONE) return;
   lastInput=millis();
-  if(dimmed) {oled.dim(false);dimmed=false;}
+  if(dimmed) {dimmed=false;applyDisplay();}
   if(page==INFRARED && handleIR(a)) return;
   if(page<0) {
     if(a==UP || a==DOWN) {
-      cardTransition(a==DOWN?1:-1);
-      selected=(selected+(a==DOWN?1:APP_COUNT-1))%APP_COUNT;
+      int next=(selected+(a==DOWN?1:APP_COUNT-1))%APP_COUNT;
+      if(next/6!=selected/6) transition(a==DOWN?1:-1);
+      selected=next;
     } else if(a==CLICK || a==RIGHT) {
-      if(busy && selected!=INFO && selected!=INFRARED) return;
+      if(busy && selected!=INFO && selected!=INFRARED && selected!=SETTINGS) return;
       transition(1);
       page=selected;item=0;
       if(page==INFRARED) {irScreen=IR_MENU;irDetail=false;irDeleteConfirm=false;teachStep=-1;}
       if(page==BLE || page==WIFI || page==SIGNAL) startScan(page==BLE?BLE:WIFI);
       else if(page==MONITOR || page==CHANNELS) startMonitor(1);
+      else if(page==GRAPH) openGraph();
     }
   } else if(a==LEFT) {
     if(monitorRunning) stopMonitor();
+    if(page==TERMINAL) stopTerminal();
+    if(page==SETTINGS) calibrationAt=0;
     transition(-1);page=-1;
+  } else if(page==GRAPH) {handleGraph(a);
+  } else if(page==TERMINAL) {handleTerminal(a);
+  } else if(page==SETTINGS) {handleSettings(a);
   } else if(page==MONITOR || page==CHANNELS) {
     if(a==CLICK) {
       if(monitorRunning) stopMonitor();
@@ -891,6 +1226,7 @@ void setup() {
   centerX=sx/32;centerY=sy/32;
   IrReceiver.begin(IR_PIN,DISABLE_LED_FEEDBACK);
   loadIR();
+  loadUI();applyDisplay();
   jobs=xQueueCreate(1,sizeof(int));
   done=xQueueCreate(1,sizeof(ScanDone));
   if(jobs && done && xTaskCreate(radioWorker,"pulse-radio",8192,nullptr,1,nullptr)!=pdPASS) {
@@ -904,18 +1240,21 @@ void loop() {
   pollIR();
   pollScan();
   pollMonitor();
+  pollGraph();pollTerminal();pollSettings();
   pollSerial();
   Action a=getAction();
   if(a==NONE && pendingRemote!=NONE) a=pendingRemote;
   pendingRemote=NONE;
   if(a!=NONE) handle(a);
-  if(!dimmed && !busy && !monitorRunning && millis()-lastInput>30000) {
-    oled.dim(true);dimmed=true;
+  uint32_t dimAfter=dimTimeouts[ui.timeoutIndex];
+  if(!dimmed && dimAfter && !busy && !monitorRunning && millis()-lastInput>dimAfter) {
+    dimmed=true;applyDisplay();
   }
-  if(dimmed && millis()-lastInput<30000) {oled.dim(false);dimmed=false;}
+  if(dimmed && (!dimAfter || millis()-lastInput<dimAfter)) {dimmed=false;applyDisplay();}
   if(a!=NONE || millis()-lastFrame>=(dimmed?100:26)) {
     lastFrame=millis();
     render();
   }
   delay(2);
 }
+
