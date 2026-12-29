@@ -5,9 +5,23 @@
 | Input | Action |
 |---|---|
 | Up/down | Navigate menus and results |
-| Right or click | Open selected app |
+| Right or click | Open selected category or app |
 | Left | Return |
 | Click within scanner | Refresh scan |
+
+## Main menu (v3.4-dev)
+
+The launcher has five groups, all accessible on one screen.
+
+| Category | Tools |
+|---|---|
+| Wi-Fi | Network scanner, Signal meter, Signal graph, Channel scan, Packet monitor |
+| Bluetooth | Device scanner, BLE terminal |
+| Infrared | The six existing infrared tools |
+| Games | The six existing arcade games |
+| System | Settings, Device info |
+
+Move left from a tool to its parent menu, and left again to the launcher. Infrared and Games open their existing menus directly. Navigation retains the selected category and tool when returning from a tool.
 
 ## Infrared
 
@@ -39,11 +53,11 @@ BLE and Wi-Fi discovery provide visible signal strength and standard discovery i
 
 ## Live Wi-Fi signal graph (v3.2-dev)
 
-Open **Signal graph**, wait for the network list, and choose an access point you own or are authorized to diagnose. Click to start tracking. New samples arrive after periodic passive scans; the graph shows up to 60 recent observations in RAM. Missing access point observations appear as gaps, not zero-strength readings. Click to pause/resume; move left to exit. Access point selection and graph history are not persisted.
+Open **Wi-Fi → Signal graph**, wait for the network list, and choose an access point you own or are authorized to diagnose. Click to start tracking. New samples arrive after periodic passive scans; the graph shows up to 60 recent observations in RAM. Missing access point observations appear as gaps, not zero-strength readings. Click to pause/resume; move left to exit. Access point selection and graph history are not persisted.
 
 ## BLE text terminal (v3.2-dev)
 
-Open **BLE terminal** and click to enable the local Nordic UART Service. Use a Bluetooth LE UART-compatible app on your existing phone or computer to connect to **PULSE**. The terminal accepts and displays printable text (up to 20 characters per message), and mirrors it to the USB serial monitor. It does not execute commands and is not an encrypted or authenticated communication channel.
+Open **Bluetooth → BLE terminal** and click to enable the local Nordic UART Service. Use a Bluetooth LE UART-compatible app on your existing phone or computer to connect to **PULSE**. The terminal accepts and displays printable text (up to 20 characters per message), and mirrors it to the USB serial monitor. It does not execute commands and is not an encrypted or authenticated communication channel.
 
 - Up/down: choose a short canned message.
 - Click: send the selected message while connected.
@@ -55,7 +69,7 @@ Enable it only when you want to exchange non-sensitive text with your own device
 
 ## Settings (v3.2-dev)
 
-Open **Settings** and move up/down to choose a preference. Click or move right to change it. Display contrast, auto-dim timing (off/15/30/60 seconds), animation toggle, OLED inversion and joystick X/Y inversion are stored in internal flash. Choose **Calibrate** and release the stick; the center is recalculated after a short delay. Live calibration lasts until reboot, when startup calibration is performed again. No extra components are required.
+Open **System → Settings** and move up/down to choose a preference. Click or move right to change it. Display contrast, auto-dim timing (off/15/30/60 seconds), animation toggle, OLED inversion and joystick X/Y inversion are stored in internal flash. Choose **Calibrate** and release the stick; the center is recalculated after a short delay. Live calibration lasts until reboot, when startup calibration is performed again. No extra components are required.
 
 ## Arcade (v3.3-dev)
 
