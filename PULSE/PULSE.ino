@@ -1,4 +1,4 @@
-// PULSE 3.3-dev — pocket wireless diagnostics
+// PULSE 3.4-dev — pocket wireless diagnostics
 // ESP32-S3 + SSD1306 128x64 + analog joystick + IR receiver.
 // Arduino-ESP32 3.x, Adafruit GFX, Adafruit SSD1306, IRremote 4.6.1 or later.
 // Wi-Fi/BLE scans and monitor are passive; IR is receive-only.
@@ -53,7 +53,7 @@ struct ScanDone { int count; bool error; };
 ScanRow rows[MAX_RESULTS];
 QueueHandle_t jobs=nullptr, done=nullptr;
 
-int page=-1, selected=0, item=0, count=0;
+int page=-1, item=0, count=0;
 int centerX=2048, centerY=2048;
 bool busy=false, scanError=false, dimmed=false;
 int scanType=-1, resultsType=-1;
@@ -174,33 +174,56 @@ void splash() {
       oled.drawLine(pts[progress][0],pts[progress][1],x,y,ON);
     }
     if(e>240) txt(34,38,"PULSE",2);
-    if(e>600) txt(16,56,"WIRELESS 3.3 DEV");
+    if(e>600) txt(16,56,"WIRELESS 3.4 DEV");
     oled.display();
     delay(2);
   }
 }
-const char* launcherLabels[]={"BLE","WiFi","IR","RSSI","Info","Pkt","Chan","Graph","Text","Prefs","Games"};
-float tileX=1,tileY=14;
-int launcherVisualPage=-1;
+// The launcher groups tools by purpose; IR and Games already have menus.
+const int wifiMenu[]={WIFI,SIGNAL,GRAPH,CHANNELS,MONITOR};
+const int bleMenu[]={BLE,TERMINAL};
+const int irMenu[]={INFRARED};
+const int gameMenu[]={GAMES};
+const int systemMenu[]={SETTINGS,INFO};
+struct MenuGroup {
+  const char* name;
+  const int* apps;
+  uint8_t size;
+  bool direct;
+};
+const MenuGroup menuGroups[]={
+  {"Wi-Fi",wifiMenu,5,false},
+  {"Bluetooth",bleMenu,2,false},
+  {"Infrared",irMenu,1,true},
+  {"Games",gameMenu,1,true},
+  {"System",systemMenu,2,false}
+};
+const int GROUP_COUNT=sizeof(menuGroups)/sizeof(menuGroups[0]);
+static_assert(sizeof(wifiMenu)/sizeof(int)+sizeof(bleMenu)/sizeof(int)+
+              sizeof(irMenu)/sizeof(int)+sizeof(gameMenu)/sizeof(int)+
+              sizeof(systemMenu)/sizeof(int)==APP_COUNT,"Every app needs a menu entry");
+int activeGroup=-1, groupChoice=0, toolChoice=0;
+String menuToolName(int app) {
+  if(app==WIFI) return "Network scanner";
+  if(app==BLE) return "Device scanner";
+  return appName[app];
+}
 void home() {
-  txt(0,0,"PULSE");
-  txt(86,0,"3.3 DEV");
-  oled.drawFastHLine(0,10,W,ON);
-  int lp=selected/6,first=lp*6;
-  for(int i=0;i<6 && first+i<APP_COUNT;i++) {
-    int x=1+(i%3)*42,y=14+(i/3)*19;
-    oled.drawRoundRect(x,y,40,17,2,ON);
-    String label=launcherLabels[first+i];
-    txt(x+(40-label.length()*6)/2,y+5,label);
+  bool root=activeGroup<0;
+  int rows=root?GROUP_COUNT:menuGroups[activeGroup].size;
+  int choice=root?groupChoice:toolChoice;
+  header(root?String("PULSE"):String(menuGroups[activeGroup].name));
+  if(root) txt(86,0,"3.4 DEV");
+  else txt(104,0,String(choice+1)+"/"+String(rows));
+  for(int i=0;i<rows;i++) {
+    int y=12+8*i;
+    if(i==choice) oled.fillRect(0,y-1,W,8,ON);
+    uint16_t ink=i==choice?SSD1306_BLACK:ON;
+    String label=root?String(menuGroups[i].name):menuToolName(menuGroups[activeGroup].apps[i]);
+    txt(3,y,clipped(label,19),1,ink);
+    txt(120,y,">",1,ink);
   }
-  int pos=selected%6;
-  float goalX=1+42*(pos%3),goalY=14+19*(pos/3);
-  if(lp!=launcherVisualPage || !ui.animate) {tileX=goalX;tileY=goalY;launcherVisualPage=lp;}
-  else {tileX+=(goalX-tileX)*0.42f;tileY+=(goalY-tileY)*0.42f;}
-  int hx=roundf(tileX),hy=roundf(tileY);
-  oled.drawRoundRect(hx+1,hy+1,38,15,2,ON);
-  oled.drawFastHLine(hx+3,hy+15,34,ON);
-  footer(clipped(String(appName[selected]),16)+" "+String(lp+1)+"/"+String((APP_COUNT+5)/6));
+  footer(root?"UP/DN     OK: Open":"LEFT: Back   OK: Open");
 }
 void scanView() {
   header(scanType==BLE?"BLE / scanning":"Wi-Fi / scanning");
@@ -1177,14 +1200,22 @@ void handle(Action a) {
   if(dimmed) {dimmed=false;applyDisplay();}
   if(page==INFRARED && handleIR(a)) return;
   if(page<0) {
+    bool root=activeGroup<0;
+    int rows=root?GROUP_COUNT:menuGroups[activeGroup].size;
+    int& choice=root?groupChoice:toolChoice;
     if(a==UP || a==DOWN) {
-      int next=(selected+(a==DOWN?1:APP_COUNT-1))%APP_COUNT;
-      if(next/6!=selected/6) transition(a==DOWN?1:-1);
-      selected=next;
+      choice=(choice+(a==DOWN?1:rows-1))%rows;
+    } else if(a==LEFT && !root) {
+      transition(-1);activeGroup=-1;
     } else if(a==CLICK || a==RIGHT) {
-      if(busy && selected!=INFO && selected!=INFRARED && selected!=SETTINGS && selected!=GAMES) return;
+      if(root && !menuGroups[groupChoice].direct) {
+        transition(1);activeGroup=groupChoice;toolChoice=0;
+        return;
+      }
+      int app=root?menuGroups[groupChoice].apps[0]:menuGroups[activeGroup].apps[toolChoice];
+      if(busy && app!=INFO && app!=INFRARED && app!=SETTINGS && app!=GAMES) return;
       transition(1);
-      page=selected;item=0;
+      page=app;item=0;
       if(page==INFRARED) {irScreen=IR_MENU;irDetail=false;irDeleteConfirm=false;teachStep=-1;}
       if(page==BLE || page==WIFI || page==SIGNAL) startScan(page==BLE?BLE:WIFI);
       else if(page==MONITOR || page==CHANNELS) startMonitor(1);
