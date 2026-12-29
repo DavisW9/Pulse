@@ -84,4 +84,4 @@ Open **Games** in the launcher. Browse using up/down, then click or move right t
 | Orbit Guard | Move left/right to defend the base. Click or move up to fire at incoming rocks. Three lives per run. |
 | Pulse Reflex | Wait for the direction cue, then move the joystick in that direction quickly. Complete three correct rounds. |
 
-Each game's best score is saved to internal flash when a new record is achieved. Labyrinth generates fresh layouts and scores moves; difficulty mainly adjusts speed or timing in the other games. No additional hardware or Arduino libraries are required.
+Games show the current round's score only; scores are not saved. Labyrinth generates fresh layouts and scores moves; difficulty mainly adjusts speed or timing in the other games. No additional hardware or Arduino libraries are required.
