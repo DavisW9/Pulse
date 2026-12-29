@@ -15,7 +15,7 @@ A DIY pocket-sized ESP32-S3 wireless and infrared toolkit with a monochrome OLED
 - Live Wi-Fi RSSI history for one locally selected access point, with missing-sample gaps and pause/resume.
 - Local Nordic UART BLE text terminal with joystick-selected messages and USB text input.
 - Persistent settings for OLED contrast, dim timer, inverted display, animations and joystick orientation.
-- Arcade with six original OLED mini-games, adjustable difficulty, pause/resume and persistent high scores.
+- Arcade with six original OLED mini-games, adjustable difficulty, pause/resume and per-round scores (not saved).
 
 PULSE is an independent maker project. It is not affiliated with commercial handheld wireless tools. The public edition does not capture or export Wi-Fi authentication frames, retain packet payloads, inject packets or transmit IR.
 
@@ -46,7 +46,7 @@ In **Boards Manager**, install **esp32 by Espressif Systems** (3.x) and select *
 
 1. Follow the [build and wiring guide](docs/BUILD.md).
 2. Install the ESP32 Arduino board package and required libraries.
-3. Open [PULSE/PULSE.ino](PULSE/PULSE.ino) in Arduino IDE.
+3. Open [PULSE/PULSE.ino](PULSE/PULSE.ino) in Arduino IDE. All firmware and games are in this single sketch file.
 4. Select **ESP32S3 Dev Module**, configure your flash size and PSRAM, then upload.
 5. Leave the joystick centered during boot. Move up/down to browse categories, click or move right to open a category or tool, and move left to go back.
 
@@ -60,4 +60,4 @@ In **Boards Manager**, install **esp32 by Espressif Systems** (3.x) and select *
 
 ## Status
 
-Experimental v3.4 development build. The launcher now groups all existing tools under Wi-Fi, Bluetooth, Infrared, Games and System. No wiring changes or new libraries. Hardware verification of the grouped launcher is pending.
+Experimental v3.4 development build. The launcher now groups all existing tools under Wi-Fi, Bluetooth, Infrared, Games and System. No wiring changes or new libraries. The arcade is included in the single sketch file and does not save scores. Hardware verification of the grouped launcher is pending.
