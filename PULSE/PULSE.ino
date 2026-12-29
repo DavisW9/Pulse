@@ -1,4 +1,4 @@
-// PULSE 3.2-dev — pocket wireless diagnostics
+// PULSE 3.3-dev — pocket wireless diagnostics
 // ESP32-S3 + SSD1306 128x64 + analog joystick + IR receiver.
 // Arduino-ESP32 3.x, Adafruit GFX, Adafruit SSD1306, IRremote 4.6.1 or later.
 // Wi-Fi/BLE scans and monitor are passive; IR is receive-only.
@@ -32,6 +32,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
+#include "PulseArcade.h"
 
 constexpr uint8_t SDA_PIN=8, SCL_PIN=9, JOY_X=4, JOY_Y=5, JOY_SW=6, IR_PIN=11;
 constexpr uint8_t OLED_ADDR=0x3C;
@@ -39,12 +40,14 @@ constexpr bool INVERT_X=false, INVERT_Y=false; // Change if joystick is reversed
 constexpr int DEADZONE=650, MAX_RESULTS=40;
 constexpr uint16_t W=128, H=64;
 Adafruit_SSD1306 oled(W,H,&Wire,-1);
+PulseArcade arcade;
+bool gameExitGate=false;
 constexpr uint16_t ON=SSD1306_WHITE, OFF=SSD1306_BLACK;
 
-enum App : int { BLE=0, WIFI, INFRARED, SIGNAL, INFO, MONITOR, CHANNELS, GRAPH, TERMINAL, SETTINGS, APP_COUNT };
+enum App : int { BLE=0, WIFI, INFRARED, SIGNAL, INFO, MONITOR, CHANNELS, GRAPH, TERMINAL, SETTINGS, GAMES, APP_COUNT };
 enum Action : int { NONE=0, UP, DOWN, LEFT, RIGHT, CLICK };
-const char* appName[]={"Bluetooth LE","Wi-Fi","Infrared","Signal meter","Device info","Packet monitor","Channel scan","Signal graph","BLE terminal","Settings"};
-const char* appDesc[]={"Nearby devices","Nearby Wi-Fi","IR toolkit","Wi-Fi RSSI","About PULSE","Live RX stats","2.4 GHz activity","Live Wi-Fi RSSI","Bluetooth text","Display & control"};
+const char* appName[]={"Bluetooth LE","Wi-Fi","Infrared","Signal meter","Device info","Packet monitor","Channel scan","Signal graph","BLE terminal","Settings","Games"};
+const char* appDesc[]={"Nearby devices","Nearby Wi-Fi","IR toolkit","Wi-Fi RSSI","About PULSE","Live RX stats","2.4 GHz activity","Live Wi-Fi RSSI","Bluetooth text","Display & control","Six original games"};
 struct ScanRow { char name[40]; int rssi; int channel; uint8_t bssid[6]; };
 struct ScanDone { int count; bool error; };
 ScanRow rows[MAX_RESULTS];
@@ -171,17 +174,17 @@ void splash() {
       oled.drawLine(pts[progress][0],pts[progress][1],x,y,ON);
     }
     if(e>240) txt(34,38,"PULSE",2);
-    if(e>600) txt(16,56,"WIRELESS 3.2 DEV");
+    if(e>600) txt(16,56,"WIRELESS 3.3 DEV");
     oled.display();
     delay(2);
   }
 }
-const char* launcherLabels[]={"BLE","WiFi","IR","RSSI","Info","Pkt","Chan","Graph","Text","Prefs"};
+const char* launcherLabels[]={"BLE","WiFi","IR","RSSI","Info","Pkt","Chan","Graph","Text","Prefs","Games"};
 float tileX=1,tileY=14;
 int launcherVisualPage=-1;
 void home() {
   txt(0,0,"PULSE");
-  txt(86,0,"3.2 DEV");
+  txt(86,0,"3.3 DEV");
   oled.drawFastHLine(0,10,W,ON);
   int lp=selected/6,first=lp*6;
   for(int i=0;i<6 && first+i<APP_COUNT;i++) {
@@ -1021,6 +1024,7 @@ void render() {
   else if(page==GRAPH) graphView();
   else if(page==TERMINAL) terminalView();
   else if(page==SETTINGS) settingsView();
+  else if(page==GAMES) arcade.draw(oled);
   else resultsView();
 
   // Horizontal smoothstep slide: both old and new screens are retained as
@@ -1178,13 +1182,14 @@ void handle(Action a) {
       if(next/6!=selected/6) transition(a==DOWN?1:-1);
       selected=next;
     } else if(a==CLICK || a==RIGHT) {
-      if(busy && selected!=INFO && selected!=INFRARED && selected!=SETTINGS) return;
+      if(busy && selected!=INFO && selected!=INFRARED && selected!=SETTINGS && selected!=GAMES) return;
       transition(1);
       page=selected;item=0;
       if(page==INFRARED) {irScreen=IR_MENU;irDetail=false;irDeleteConfirm=false;teachStep=-1;}
       if(page==BLE || page==WIFI || page==SIGNAL) startScan(page==BLE?BLE:WIFI);
       else if(page==MONITOR || page==CHANNELS) startMonitor(1);
       else if(page==GRAPH) openGraph();
+      else if(page==GAMES) arcade.open();
     }
   } else if(a==LEFT) {
     if(monitorRunning) stopMonitor();
@@ -1242,10 +1247,27 @@ void loop() {
   pollMonitor();
   pollGraph();pollTerminal();pollSettings();
   pollSerial();
-  Action a=getAction();
-  if(a==NONE && pendingRemote!=NONE) a=pendingRemote;
-  pendingRemote=NONE;
-  if(a!=NONE) handle(a);
+  Action a=NONE;
+  if(page==GAMES) {
+    // Arcade owns all five joystick controls while playing. Left is used by
+    // games; hold select to pause, then left exits to the arcade menu.
+    lastInput=millis();
+    int dx=(analogRead(JOY_X)-centerX)*((INVERT_X^bool(ui.flipX))?-1:1);
+    int dy=(analogRead(JOY_Y)-centerY)*((INVERT_Y^bool(ui.flipY))?-1:1);
+    if(arcade.tick(dx,dy,digitalRead(JOY_SW)==LOW,millis())) {
+      transition(-1);page=-1;gameExitGate=true;
+    }
+    pendingRemote=NONE;
+  } else {
+    a=getAction();
+    if(gameExitGate) {
+      if(abs(analogRead(JOY_X)-centerX)<500 && abs(analogRead(JOY_Y)-centerY)<500 &&
+         digitalRead(JOY_SW)==HIGH)gameExitGate=false;
+      a=NONE;pendingRemote=NONE;
+    } else if(a==NONE && pendingRemote!=NONE) a=pendingRemote;
+    pendingRemote=NONE;
+    if(a!=NONE)handle(a);
+  }
   uint32_t dimAfter=dimTimeouts[ui.timeoutIndex];
   if(!dimmed && dimAfter && !busy && !monitorRunning && millis()-lastInput>dimAfter) {
     dimmed=true;applyDisplay();
@@ -1257,4 +1279,5 @@ void loop() {
   }
   delay(2);
 }
+
 
