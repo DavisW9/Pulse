@@ -15,6 +15,7 @@ A DIY pocket-sized ESP32-S3 wireless and infrared toolkit with a monochrome OLED
 - Live Wi-Fi RSSI history for one locally selected access point, with missing-sample gaps and pause/resume.
 - Local Nordic UART BLE text terminal with joystick-selected messages and USB text input.
 - Persistent settings for OLED contrast, dim timer, inverted display, animations and joystick orientation.
+- Arcade with six original OLED mini-games, adjustable difficulty, pause/resume and persistent high scores.
 
 PULSE is an independent maker project. It is not affiliated with commercial handheld wireless tools. The public edition does not capture or export Wi-Fi authentication frames, retain packet payloads, inject packets or transmit IR.
 
@@ -59,4 +60,4 @@ In **Boards Manager**, install **esp32 by Espressif Systems** (3.x) and select *
 
 ## Status
 
-Experimental v3.2 development build. The four new software-only tools use the existing ESP32-S3, OLED, joystick and IR receiver; no wiring changes. The v3.1 release successfully passed the ESP32-S3 compile check. The v3.2 changes are pending compile and hardware verification.
+Experimental v3.3 development build. Six new software-only games use the existing ESP32-S3, OLED and joystick; no wiring changes or new libraries. The v3.2 development build passed the ESP32-S3 compile check. The arcade mechanics have been smoke-tested with simulated inputs; v3.3 hardware verification is pending.
