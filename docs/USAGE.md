@@ -36,3 +36,23 @@ Open Serial Monitor at 115200 baud with newline termination.
 ## Wireless diagnostics
 
 BLE and Wi-Fi discovery provide visible signal strength and standard discovery information. Packet Monitor and Channel Scan show aggregate packet counts or recent packet rates by 2.4 GHz channel. Neither monitor stores frame contents. Only use radio diagnostics where you have permission, and respect nearby people's privacy.
+
+## Live Wi-Fi signal graph (v3.2-dev)
+
+Open **Signal graph**, wait for the network list, and choose an access point you own or are authorized to diagnose. Click to start tracking. New samples arrive after periodic passive scans; the graph shows up to 60 recent observations in RAM. Missing access point observations appear as gaps, not zero-strength readings. Click to pause/resume; move left to exit. Access point selection and graph history are not persisted.
+
+## BLE text terminal (v3.2-dev)
+
+Open **BLE terminal** and click to enable the local Nordic UART Service. Use a Bluetooth LE UART-compatible app on your existing phone or computer to connect to **PULSE**. The terminal accepts and displays printable text (up to 20 characters per message), and mirrors it to the USB serial monitor. It does not execute commands and is not an encrypted or authenticated communication channel.
+
+- Up/down: choose a short canned message.
+- Click: send the selected message while connected.
+- In Serial Monitor at 115200 baud with newline termination, send `BLETEXT Hello PULSE` to send your own text (first 20 printable ASCII characters).
+- Left: exit and stop the terminal.
+- No BLE client? Click to stop advertising.
+
+Enable it only when you want to exchange non-sensitive text with your own device; do not enter credentials.
+
+## Settings (v3.2-dev)
+
+Open **Settings** and move up/down to choose a preference. Click or move right to change it. Display contrast, auto-dim timing (off/15/30/60 seconds), animation toggle, OLED inversion and joystick X/Y inversion are stored in internal flash. Choose **Calibrate** and release the stick; the center is recalculated after a short delay. Live calibration lasts until reboot, when startup calibration is performed again. No extra components are required.
